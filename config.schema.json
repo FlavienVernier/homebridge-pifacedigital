@@ -1,0 +1,130 @@
+{
+  "pluginAlias": "PifaceDigital",
+  "pluginType": "platform",
+  "singular": true,
+  "headerDisplay": "Expose the 8 inputs and 8 outputs of one or more PiFace Digital boards to Apple Home. SPI must be enabled on the Raspberry Pi (`sudo raspi-config nonint do_spi 0`). Outputs 0 and 1 drive the two relays.",
+  "footerDisplay": "Board numbers are the hardware address set by jumpers JP1/JP2 (0 when there is only one board).",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "title": "Name",
+        "type": "string",
+        "default": "PiFace Digital",
+        "required": true
+      },
+      "outputs": {
+        "title": "Outputs",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "title": "Name", "type": "string", "required": true },
+            "board": { "title": "Board", "type": "integer", "default": 0, "minimum": 0, "maximum": 3 },
+            "pin": { "title": "Output", "type": "integer", "minimum": 0, "maximum": 7, "required": true, "description": "0 and 1 are the relays." },
+            "type": {
+              "title": "Shown in Home as",
+              "type": "string",
+              "default": "switch",
+              "oneOf": [
+                { "title": "Switch", "enum": ["switch"] },
+                { "title": "Outlet", "enum": ["outlet"] },
+                { "title": "Light", "enum": ["lightbulb"] },
+                { "title": "Fan", "enum": ["fan"] }
+              ]
+            },
+            "autoOff": {
+              "title": "Auto-off (seconds)",
+              "type": "number",
+              "minimum": 0,
+              "maximum": 86400,
+              "description": "Switch the output off after this delay, e.g. 0.5 for a gate opener pulse. 0 or empty: stays on."
+            }
+          }
+        }
+      },
+      "inputs": {
+        "title": "Inputs",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "title": "Name", "type": "string", "required": true },
+            "board": { "title": "Board", "type": "integer", "default": 0, "minimum": 0, "maximum": 3 },
+            "pin": { "title": "Input", "type": "integer", "minimum": 0, "maximum": 7, "required": true, "description": "0 to 3 are also the on-board push buttons." },
+            "type": {
+              "title": "Shown in Home as",
+              "type": "string",
+              "default": "contact",
+              "oneOf": [
+                { "title": "Contact sensor (door, window)", "enum": ["contact"] },
+                { "title": "Motion sensor", "enum": ["motion"] },
+                { "title": "Occupancy sensor", "enum": ["occupancy"] },
+                { "title": "Leak sensor", "enum": ["leak"] },
+                { "title": "Button (single, double, long press)", "enum": ["button"] }
+              ]
+            },
+            "invert": {
+              "title": "Invert",
+              "type": "boolean",
+              "default": false,
+              "description": "By default an input is active when connected to ground (switch closed)."
+            },
+            "debounce": {
+              "title": "Debounce (ms)",
+              "type": "integer",
+              "default": 20,
+              "minimum": 0,
+              "maximum": 5000
+            }
+          }
+        }
+      },
+      "pollInterval": {
+        "title": "Input polling interval (ms)",
+        "type": "integer",
+        "default": 50,
+        "minimum": 10,
+        "maximum": 1000
+      },
+      "spiBus": { "title": "SPI bus", "type": "integer", "default": 0, "minimum": 0, "maximum": 6 },
+      "spiChipSelect": { "title": "SPI chip select (CE)", "type": "integer", "default": 0, "minimum": 0, "maximum": 1 },
+      "spiSpeedHz": { "title": "SPI speed (Hz)", "type": "integer", "default": 1000000, "minimum": 10000, "maximum": 10000000 }
+    }
+  },
+  "layout": [
+    "name",
+    {
+      "key": "outputs",
+      "type": "array",
+      "orderable": false,
+      "buttonText": "Add output",
+      "items": [
+        {
+          "type": "flex",
+          "flex-flow": "row wrap",
+          "items": ["outputs[].name", "outputs[].board", "outputs[].pin", "outputs[].type", "outputs[].autoOff"]
+        }
+      ]
+    },
+    {
+      "key": "inputs",
+      "type": "array",
+      "orderable": false,
+      "buttonText": "Add input",
+      "items": [
+        {
+          "type": "flex",
+          "flex-flow": "row wrap",
+          "items": ["inputs[].name", "inputs[].board", "inputs[].pin", "inputs[].type", "inputs[].invert", "inputs[].debounce"]
+        }
+      ]
+    },
+    {
+      "type": "fieldset",
+      "title": "Advanced",
+      "expandable": true,
+      "items": ["pollInterval", "spiBus", "spiChipSelect", "spiSpeedHz"]
+    }
+  ]
+}
