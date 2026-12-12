@@ -2,60 +2,109 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { DEFAULTS, normalizeConfig } from '../src/config.js';
+import { analogChannel, digitalPin } from '../src/settings.js';
 
 describe('normalizeConfig', () => {
   it('applies defaults', () => {
     const { config, problems } = normalizeConfig({
-      outputs: [{ name: 'Relay', pin: 0 }],
-      inputs: [{ name: 'Door', pin: 3 }],
+      outputs: [{ name: 'Relay', port: 'D4' }],
+      inputs: [{ name: 'Button', port: 'D2' }, { name: 'Sound', port: 'A0', type: 'motion' }],
+      sensors: [{ name: 'Living room', port: 'D7' }],
     });
     assert.deepEqual(problems, []);
-    assert.deepEqual(config.outputs, [{ name: 'Relay', board: 0, pin: 0, type: 'switch', autoOff: 0 }]);
-    assert.deepEqual(config.inputs, [{ name: 'Door', board: 0, pin: 3, type: 'contact', invert: false, debounce: DEFAULTS.debounce }]);
+    assert.equal(config.model, 'grovepi+');
+    assert.equal(config.i2cBus, 1);
     assert.equal(config.pollInterval, DEFAULTS.pollInterval);
-    assert.equal(config.spiChipSelect, 0);
+    assert.deepEqual(config.outputs, [{ name: 'Relay', port: 'D4', type: 'switch', autoOff: 0 }]);
+    assert.deepEqual(config.inputs, [
+      { name: 'Button', port: 'D2', type: 'contact', source: 'digital', invert: false, debounce: 20 },
+      { name: 'Sound', port: 'A0', type: 'motion', source: 'analog', invert: false, debounce: 0, threshold: 512, hysteresis: 20 },
+    ]);
+    assert.deepEqual(config.sensors, [{ name: 'Living room', port: 'D7', type: 'dht11', interval: 30 }]);
+    assert.equal(config.lcd, null);
   });
 
   it('accepts an empty config', () => {
     const { config, problems } = normalizeConfig(undefined);
     assert.deepEqual(problems, []);
-    assert.deepEqual(config.outputs, []);
-    assert.deepEqual(config.inputs, []);
+    assert.deepEqual([config.outputs, config.inputs, config.sensors], [[], [], []]);
+  });
+
+  it('accepts lower-case ports and port numbers', () => {
+    const { config, problems } = normalizeConfig({ outputs: [{ name: 'A', port: 'd5' }, { name: 'B', port: 3 }] });
+    assert.deepEqual(problems, []);
+    assert.deepEqual(config.outputs.map((o) => o.port), ['D5', 'D3']);
+  });
+
+  it('checks ports against the board model', () => {
+    const { config, problems } = normalizeConfig({
+      model: 'GrovePi Zero',
+      outputs: [{ name: 'Relay', port: 'D4' }, { name: 'Relay 2', port: 'A2' }, { name: 'LED', port: 'D3', type: 'dimmer' }],
+    });
+    assert.equal(config.model, 'grovepi0');
+    assert.deepEqual(config.outputs.map((o) => o.name), ['Relay 2', 'LED']);
+    assert.match(problems.join('\n'), /"port" must be one of D3, A0, A1, A2 on a GrovePi Zero/);
   });
 
   it('drops invalid entries and explains why', () => {
     const { config, problems } = normalizeConfig({
+      model: 'raspberry',
       outputs: [
-        { name: 'Ok', pin: 1, autoOff: 0.5, type: 'outlet' },
-        { pin: 2 },
-        { name: 'Bad pin', pin: 8 },
-        { name: 'Bad board', pin: 1, board: 4 },
-        { name: 'Bad type', pin: 3, type: 'garage' },
-        { name: 'Duplicate', pin: 1 },
-        { name: 'Bad delay', pin: 4, autoOff: -1 },
+        { name: 'Ok', port: 'D2', autoOff: 0.5, type: 'outlet' },
+        { port: 'D3' },
+        { name: 'Bad port', port: 'D9' },
+        { name: 'Bad type', port: 'D3', type: 'garage' },
+        { name: 'Duplicate', port: 'D2' },
+        { name: 'No PWM', port: 'D4', type: 'dimmer' },
+        { name: 'Bad delay', port: 'D8', autoOff: -1 },
       ],
       inputs: [
-        { name: 'Same pin as an output is fine', pin: 1 },
-        { name: 'Bad debounce', pin: 2, debounce: 'x' },
+        { name: 'Analog on D', port: 'D5', source: 'analog' },
+        { name: 'Analog button', port: 'A1', type: 'button' },
+        { name: 'Bad debounce', port: 'D6', debounce: 'x' },
+        { name: 'Bad threshold', port: 'A2', threshold: 2000 },
       ],
+      sensors: [
+        { name: 'Light on D', port: 'D7', type: 'light' },
+        { name: 'Bad sensor', port: 'D7', type: 'co2' },
+        { name: 'Too fast', port: 'D7', type: 'dht22', interval: 1 },
+      ],
+      lcd: { enabled: true, language: 'de' },
       pollInterval: 1,
     });
+    assert.equal(config.model, 'grovepi+');
     assert.deepEqual(config.outputs.map((o) => o.name), ['Ok', 'Bad delay']);
     assert.equal(config.outputs[0].autoOff, 0.5);
     assert.equal(config.outputs[1].autoOff, 0);
-    assert.deepEqual(config.inputs.map((i) => [i.name, i.debounce]), [
-      ['Same pin as an output is fine', 20],
-      ['Bad debounce', 20],
+    assert.deepEqual(config.inputs.map((i) => [i.name, i.debounce, i.threshold]), [
+      ['Bad debounce', 20, undefined],
+      ['Bad threshold', 0, 512],
     ]);
+    assert.deepEqual(config.sensors.map((s) => [s.name, s.interval]), [['Too fast', 30]]);
+    assert.equal(config.lcd.language, 'fr');
     assert.equal(config.pollInterval, DEFAULTS.pollInterval);
     const text = problems.join('\n');
-    for (const pattern of [/"name" is missing/, /"pin" must be 0..7/, /"board" must be 0..3/, /"type" must be one of/, /already used/, /auto-off disabled/, /debounce/, /pollInterval/]) {
+    for (const pattern of [
+      /model/, /"name" is missing/, /"port" must be one of/, /"type" must be one of/, /already used by "Ok"/,
+      /needs a PWM port/, /auto-off disabled/, /analog input needs an analog port/, /button must be a digital input/,
+      /debounce/, /threshold/, /sensor needs an analog port/, /interval/, /language/, /pollInterval/,
+    ]) {
       assert.match(text, pattern);
     }
   });
 
-  it('accepts numbers given as strings', () => {
-    const { config } = normalizeConfig({ outputs: [{ name: 'A', pin: '2', board: '1' }] });
-    assert.deepEqual(config.outputs[0], { name: 'A', board: 1, pin: 2, type: 'switch', autoOff: 0 });
+  it('configures the LCD', () => {
+    const { config } = normalizeConfig({ lcd: { enabled: true, rotate: 0, language: 'en', name: 'Screen' } });
+    assert.deepEqual(config.lcd, { name: 'Screen', rotate: 0, language: 'en', title: 'GrovePi' });
+    assert.equal(normalizeConfig({ lcd: { enabled: false } }).config.lcd, null);
+  });
+});
+
+describe('ports', () => {
+  it('maps Grove ports to Arduino pins and analog channels', () => {
+    assert.equal(digitalPin('D4'), 4);
+    assert.equal(digitalPin('A0'), 14);
+    assert.equal(digitalPin('A2'), 16);
+    assert.equal(analogChannel('A1'), 1);
   });
 });

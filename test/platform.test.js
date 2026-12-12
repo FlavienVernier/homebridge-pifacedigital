@@ -4,10 +4,10 @@ import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
 import * as hap from '@homebridge/hap-nodejs';
 
-import { PifaceDigitalPlatform } from '../src/platform.js';
+import { GrovePiPlatform, thermistorToCelsius } from '../src/platform.js';
 import { PLATFORM_NAME, PLUGIN_NAME } from '../src/settings.js';
 import { DOUBLE_PRESS_MS, LONG_PRESS_MS } from '../src/accessories/input-accessory.js';
-import { FakeSpi, recordingLog } from './fake-spi.js';
+import { FakeI2c, noSleep, recordingLog } from './fake-i2c.js';
 
 /** Just enough of Homebridge's PlatformAccessory for the plugin. */
 class FakePlatformAccessory {
@@ -55,20 +55,23 @@ class FakeApi extends EventEmitter {
 
 const { Service, Characteristic } = hap;
 
-async function start(config, { spi = new FakeSpi([0]), cached = [] } = {}) {
+GrovePiPlatform.sleep = noSleep;
+
+async function start(config, { bus = FakeI2c.withGrovePi(), cached = [] } = {}) {
   const api = new FakeApi();
   const log = recordingLog();
-  PifaceDigitalPlatform.openTransport = async () => spi;
-  const platform = new PifaceDigitalPlatform(log, { platform: PLATFORM_NAME, ...config }, api);
+  GrovePiPlatform.openTransport = async () => bus;
+  const platform = new GrovePiPlatform(log, { platform: PLATFORM_NAME, ...config }, api);
   cached.forEach((acc) => platform.configureAccessory(acc));
   api.emit('didFinishLaunching');
   await platform.ready;
-  return { api, log, platform, spi };
+  return { api, log, platform, bus, fake: bus.grovepi };
 }
 
 const byName = (accessories, name) => accessories.find((a) => a.displayName === name);
+const characteristic = (ctx, name, service, type) => byName(ctx.api.registered, name).getService(service).getCharacteristic(type);
 
-describe('PifaceDigitalPlatform', () => {
+describe('GrovePiPlatform', () => {
   let platform;
 
   afterEach(async () => {
@@ -77,84 +80,160 @@ describe('PifaceDigitalPlatform', () => {
     mock.timers.reset();
   });
 
-  it('creates one accessory per input and output', async () => {
+  it('creates one accessory per output, input and sensor', async () => {
     const ctx = await start({
-      outputs: [{ name: 'Gate', pin: 0, autoOff: 1 }, { name: 'Lamp', pin: 2, type: 'lightbulb' }],
-      inputs: [{ name: 'Door', pin: 0 }, { name: 'Bell', pin: 1, type: 'button' }],
+      outputs: [{ name: 'Gate', port: 'D4', autoOff: 1 }, { name: 'Lamp', port: 'D5', type: 'dimmer' }],
+      inputs: [{ name: 'Door', port: 'D2' }, { name: 'Bell', port: 'D3', type: 'button' }],
+      sensors: [{ name: 'Living room', port: 'D7', type: 'dht22' }, { name: 'Light', port: 'A0', type: 'light' }],
     });
     platform = ctx.platform;
-    assert.deepEqual(ctx.api.registered.map((a) => a.displayName), ['Gate', 'Lamp', 'Door', 'Bell']);
+    assert.deepEqual(ctx.api.registered.map((a) => a.displayName), ['Gate', 'Lamp', 'Door', 'Bell', 'Living room', 'Light']);
     assert.ok(byName(ctx.api.registered, 'Gate').getService(Service.Switch));
-    assert.ok(byName(ctx.api.registered, 'Lamp').getService(Service.Lightbulb));
+    assert.ok(byName(ctx.api.registered, 'Lamp').getService(Service.Lightbulb).testCharacteristic(Characteristic.Brightness));
     assert.ok(byName(ctx.api.registered, 'Door').getService(Service.ContactSensor));
     assert.ok(byName(ctx.api.registered, 'Bell').getService(Service.StatelessProgrammableSwitch));
+    assert.ok(byName(ctx.api.registered, 'Living room').getService(Service.TemperatureSensor));
+    assert.ok(byName(ctx.api.registered, 'Living room').getService(Service.HumiditySensor));
+    assert.ok(byName(ctx.api.registered, 'Light').getService(Service.LightSensor));
     const info = byName(ctx.api.registered, 'Lamp').getService(Service.AccessoryInformation);
-    assert.equal(info.getCharacteristic(Characteristic.SerialNumber).value, 'board0-out2');
+    assert.equal(info.getCharacteristic(Characteristic.SerialNumber).value, 'D5-out');
+    assert.equal(ctx.fake.modes.get(4), 'output');
+    assert.equal(ctx.fake.modes.get(2), 'input');
+    assert.match(ctx.log.lines.join('\n'), /GrovePi\+ found, firmware 1\.4\.0/);
   });
 
-  it('switches an output from HomeKit', async () => {
-    const ctx = await start({ outputs: [{ name: 'Lamp', pin: 2, type: 'lightbulb' }] });
+  it('switches a relay from HomeKit', async () => {
+    const ctx = await start({ outputs: [{ name: 'Relay', port: 'D4', type: 'outlet' }] });
     platform = ctx.platform;
-    const on = byName(ctx.api.registered, 'Lamp').getService(Service.Lightbulb).getCharacteristic(Characteristic.On);
+    const on = characteristic(ctx, 'Relay', Service.Outlet, Characteristic.On);
     await on.handleSetRequest(true);
-    assert.equal(ctx.spi.output(0, 2), true);
+    assert.equal(ctx.fake.outputs.get(4), 1);
     assert.equal(await on.handleGetRequest(), true);
     await on.handleSetRequest(false);
-    assert.equal(ctx.spi.output(0, 2), false);
+    assert.equal(ctx.fake.outputs.get(4), 0);
   });
 
-  it('reports an SPI error to HomeKit instead of crashing', async () => {
-    const ctx = await start({ outputs: [{ name: 'Lamp', pin: 2 }] });
+  it('keeps an output on across a restart', async () => {
+    const bus = FakeI2c.withGrovePi();
+    bus.grovepi.modes.set(4, 'output');
+    bus.grovepi.outputs.set(4, 1);
+    const ctx = await start({ outputs: [{ name: 'Relay', port: 'D4' }] }, { bus });
     platform = ctx.platform;
-    const on = byName(ctx.api.registered, 'Lamp').getService(Service.Switch).getCharacteristic(Characteristic.On);
-    ctx.spi.failNext = 1;
+    assert.equal(bus.grovepi.outputs.get(4), 1);
+    assert.equal(characteristic(ctx, 'Relay', Service.Switch, Characteristic.On).value, true);
+  });
+
+  it('dims a PWM light and remembers its level', async () => {
+    const ctx = await start({ outputs: [{ name: 'LED', port: 'D6', type: 'dimmer' }] });
+    platform = ctx.platform;
+    const on = characteristic(ctx, 'LED', Service.Lightbulb, Characteristic.On);
+    const brightness = characteristic(ctx, 'LED', Service.Lightbulb, Characteristic.Brightness);
+    assert.equal(ctx.fake.pwm.get(6), 0);
+    await brightness.handleSetRequest(50);
+    assert.equal(ctx.fake.pwm.get(6), 0, 'still off');
+    await on.handleSetRequest(true);
+    assert.equal(ctx.fake.pwm.get(6), 128);
+    await brightness.handleSetRequest(100);
+    assert.equal(ctx.fake.pwm.get(6), 255);
+    assert.deepEqual(byName(ctx.api.registered, 'LED').context.saved, { on: true, brightness: 100 });
+  });
+
+  it('reports an I2C error to HomeKit instead of crashing', async () => {
+    const ctx = await start({ outputs: [{ name: 'Lamp', port: 'D2' }] });
+    platform = ctx.platform;
+    const on = characteristic(ctx, 'Lamp', Service.Switch, Characteristic.On);
+    ctx.bus.failNext = 3;
     await assert.rejects(on.handleSetRequest(true), (status) => status === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   });
 
   it('turns an output off after the auto-off delay', async () => {
     mock.timers.enable({ apis: ['setTimeout'] });
-    const ctx = await start({ outputs: [{ name: 'Gate', pin: 0, autoOff: 0.5 }] });
+    const ctx = await start({ outputs: [{ name: 'Gate', port: 'D4', autoOff: 0.5 }] });
     platform = ctx.platform;
-    const on = byName(ctx.api.registered, 'Gate').getService(Service.Switch).getCharacteristic(Characteristic.On);
+    const on = characteristic(ctx, 'Gate', Service.Switch, Characteristic.On);
     await on.handleSetRequest(true);
-    assert.equal(ctx.spi.output(0, 0), true);
+    assert.equal(ctx.fake.outputs.get(4), 1);
     mock.timers.tick(499);
-    await Promise.resolve();
-    assert.equal(ctx.spi.output(0, 0), true);
+    await new Promise(setImmediate);
+    assert.equal(ctx.fake.outputs.get(4), 1);
     mock.timers.tick(1);
     await new Promise(setImmediate);
-    assert.equal(ctx.spi.output(0, 0), false);
+    assert.equal(ctx.fake.outputs.get(4), 0);
     assert.equal(on.value, false);
   });
 
   it('switches off a pulse output that was left on before a restart', async () => {
-    const spi = new FakeSpi([0]);
-    spi.chip(0).registers[0x14] = 0b11; // OLATA: outputs 0 and 1 on
-    const ctx = await start({ outputs: [{ name: 'Gate', pin: 0, autoOff: 1 }, { name: 'Pump', pin: 1 }] }, { spi });
+    const bus = FakeI2c.withGrovePi();
+    for (const pin of [4, 5]) {
+      bus.grovepi.modes.set(pin, 'output');
+      bus.grovepi.outputs.set(pin, 1);
+    }
+    const ctx = await start({ outputs: [{ name: 'Gate', port: 'D4', autoOff: 1 }, { name: 'Pump', port: 'D5' }] }, { bus });
     platform = ctx.platform;
-    assert.equal(spi.output(0, 0), false);
-    assert.equal(spi.output(0, 1), true, 'a normal output keeps its state');
+    assert.equal(bus.grovepi.outputs.get(4), 0);
+    assert.equal(bus.grovepi.outputs.get(5), 1, 'a normal output keeps its state');
   });
 
   it('updates sensors when an input changes, honouring invert', async () => {
     const ctx = await start({
       inputs: [
-        { name: 'Door', pin: 0, debounce: 0 },
-        { name: 'Motion', pin: 1, type: 'motion', invert: true, debounce: 0 },
+        { name: 'Door', port: 'D2', debounce: 0 },
+        { name: 'PIR', port: 'D8', type: 'motion', invert: true, debounce: 0 },
+        { name: 'Water', port: 'A1', type: 'leak', threshold: 300 },
+        { name: 'Ranger', port: 'D7', type: 'occupancy', source: 'ultrasonic', threshold: 40 },
       ],
     });
     platform = ctx.platform;
-    const door = byName(ctx.api.registered, 'Door').getService(Service.ContactSensor).getCharacteristic(Characteristic.ContactSensorState);
-    const motion = byName(ctx.api.registered, 'Motion').getService(Service.MotionSensor).getCharacteristic(Characteristic.MotionDetected);
+    const door = characteristic(ctx, 'Door', Service.ContactSensor, Characteristic.ContactSensorState);
+    const pir = characteristic(ctx, 'PIR', Service.MotionSensor, Characteristic.MotionDetected);
+    const water = characteristic(ctx, 'Water', Service.LeakSensor, Characteristic.LeakDetected);
+    const ranger = characteristic(ctx, 'Ranger', Service.OccupancySensor, Characteristic.OccupancyDetected);
     assert.equal(door.value, Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
-    assert.equal(motion.value, true, 'inverted input open = motion');
+    assert.equal(pir.value, true, 'inverted input low = motion');
+    assert.equal(water.value, Characteristic.LeakDetected.LEAK_NOT_DETECTED);
+    assert.equal(ranger.value, Characteristic.OccupancyDetected.OCCUPANCY_NOT_DETECTED);
 
-    ctx.spi.setInput(0, 0, true);
-    ctx.spi.setInput(0, 1, true);
-    await ctx.platform.controller.poll();
+    ctx.fake.inputs.set(2, 1);
+    ctx.fake.inputs.set(8, 1);
+    ctx.fake.analog.set(1, 600);
+    ctx.fake.distance.set(7, 25);
+    await ctx.platform.controller.poll({ force: true });
     assert.equal(door.value, Characteristic.ContactSensorState.CONTACT_DETECTED);
-    assert.equal(motion.value, false);
+    assert.equal(pir.value, false);
+    assert.equal(water.value, Characteristic.LeakDetected.LEAK_DETECTED);
+    assert.equal(ranger.value, Characteristic.OccupancyDetected.OCCUPANCY_DETECTED);
     assert.equal(await door.handleGetRequest(), Characteristic.ContactSensorState.CONTACT_DETECTED);
+  });
+
+  it('reads temperature, humidity and light', async () => {
+    const bus = FakeI2c.withGrovePi();
+    bus.grovepi.dht.set(7, { temperature: 21.5, humidity: 40 });
+    bus.grovepi.analog.set(0, 1023);
+    bus.grovepi.analog.set(1, 512);
+    const ctx = await start({
+      sensors: [
+        { name: 'Room', port: 'D7', type: 'dht22' },
+        { name: 'Light', port: 'A0', type: 'light', maxLux: 500 },
+        { name: 'Outside', port: 'A1', type: 'temperature' },
+      ],
+    }, { bus });
+    platform = ctx.platform;
+    assert.equal(characteristic(ctx, 'Room', Service.TemperatureSensor, Characteristic.CurrentTemperature).value, 21.5);
+    assert.equal(characteristic(ctx, 'Room', Service.HumiditySensor, Characteristic.CurrentRelativeHumidity).value, 40);
+    assert.equal(characteristic(ctx, 'Light', Service.LightSensor, Characteristic.CurrentAmbientLightLevel).value, 500);
+    assert.equal(characteristic(ctx, 'Outside', Service.TemperatureSensor, Characteristic.CurrentTemperature).value, 25);
+
+    bus.grovepi.dht.set(7, { temperature: 22, humidity: 41 });
+    await ctx.platform.controller.poll({ force: true });
+    assert.equal(characteristic(ctx, 'Room', Service.TemperatureSensor, Characteristic.CurrentTemperature).value, 22);
+  });
+
+  it('reports a sensor that was never read as not responding', async () => {
+    const ctx = await start({ sensors: [{ name: 'Room', port: 'D7', type: 'dht11' }] });
+    platform = ctx.platform;
+    const temperature = characteristic(ctx, 'Room', Service.TemperatureSensor, Characteristic.CurrentTemperature);
+    await assert.rejects(temperature.handleGetRequest(), (status) => status === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.match(ctx.log.lines.join('\n'), /Room: unable to read: invalid DHT reading/);
   });
 
   describe('button', () => {
@@ -163,7 +242,7 @@ describe('PifaceDigitalPlatform', () => {
 
     beforeEach(async () => {
       mock.timers.enable({ apis: ['setTimeout'] });
-      ctx = await start({ inputs: [{ name: 'Bell', pin: 3, type: 'button', debounce: 0 }] });
+      ctx = await start({ inputs: [{ name: 'Bell', port: 'D3', type: 'button', debounce: 0 }] });
       platform = ctx.platform;
       events = [];
       const service = byName(ctx.api.registered, 'Bell').getService(Service.StatelessProgrammableSwitch);
@@ -171,8 +250,8 @@ describe('PifaceDigitalPlatform', () => {
     });
 
     const press = async (down) => {
-      ctx.spi.setInput(0, 3, down);
-      await ctx.platform.controller.poll();
+      ctx.fake.inputs.set(3, down ? 1 : 0);
+      await ctx.platform.controller.poll({ force: true });
     };
     const E = Characteristic.ProgrammableSwitchEvent;
 
@@ -203,15 +282,79 @@ describe('PifaceDigitalPlatform', () => {
     });
   });
 
+  describe('LCD', () => {
+    /** Wait until everything queued for the LCD has been written. */
+    const lcdIdle = (ctx) => ctx.platform.display.lcd.queue.run(() => {});
+
+    it('shows the state of the accessories and follows changes', async () => {
+      const bus = FakeI2c.withGrovePi().addLcd();
+      const ctx = await start({
+        outputs: [{ name: 'Lampe salon', port: 'D4' }],
+        inputs: [{ name: 'Porte', port: 'D2', debounce: 0 }],
+        lcd: { enabled: true, name: 'Écran', rotate: 0 },
+      }, { bus });
+      platform = ctx.platform;
+      assert.ok(byName(ctx.api.registered, 'Écran').getService(Service.Lightbulb));
+      assert.deepEqual(bus.lcdText.text, ['Lampe salon', 'Eteint']);
+
+      await characteristic(ctx, 'Lampe salon', Service.Switch, Characteristic.On).handleSetRequest(true);
+      await lcdIdle(ctx);
+      assert.deepEqual(bus.lcdText.text, ['Lampe salon', 'Allume']);
+
+      bus.grovepi.inputs.set(2, 1);
+      await ctx.platform.controller.poll({ force: true });
+      await lcdIdle(ctx);
+      assert.deepEqual(bus.lcdText.text, ['Porte', 'Ferme']);
+    });
+
+    it('rotates pages', async () => {
+      mock.timers.enable({ apis: ['setInterval'] });
+      const bus = FakeI2c.withGrovePi().addLcd();
+      const ctx = await start({
+        outputs: [{ name: 'A', port: 'D4' }, { name: 'B', port: 'D5' }],
+        lcd: { enabled: true, rotate: 5, language: 'en' },
+      }, { bus });
+      platform = ctx.platform;
+      assert.deepEqual(bus.lcdText.text, ['A', 'Off']);
+      mock.timers.tick(5000);
+      await lcdIdle(ctx);
+      assert.deepEqual(bus.lcdText.text, ['B', 'Off']);
+    });
+
+    it('controls the backlight colour from HomeKit', async () => {
+      const bus = FakeI2c.withGrovePi().addLcd({ v5: true });
+      const ctx = await start({ lcd: { enabled: true, name: 'Screen' } }, { bus });
+      platform = ctx.platform;
+      const regs = bus.lcdRgb.registers;
+      const rgb = () => [regs[6], regs[7], regs[8]];
+      assert.deepEqual(rgb(), [255, 255, 255]);
+      assert.deepEqual(bus.lcdText.text, ['GrovePi', 'Aucun accessoire']);
+      const service = byName(ctx.api.registered, 'Screen').getService(Service.Lightbulb);
+      await service.getCharacteristic(Characteristic.Saturation).handleSetRequest(100);
+      await service.getCharacteristic(Characteristic.Hue).handleSetRequest(240);
+      assert.deepEqual(rgb(), [0, 0, 255]);
+      await service.getCharacteristic(Characteristic.On).handleSetRequest(false);
+      assert.deepEqual(rgb(), [0, 0, 0]);
+      assert.equal(bus.lcdText.displayOn, false);
+    });
+
+    it('works without a GrovePi', async () => {
+      const bus = new FakeI2c().addLcd();
+      const ctx = await start({ lcd: { enabled: true } }, { bus });
+      platform = ctx.platform;
+      assert.deepEqual(ctx.api.registered.map((a) => a.displayName), ['Écran']);
+    });
+  });
+
   it('reuses cached accessories, changes their type and removes stale ones', async () => {
     const first = await start({
-      outputs: [{ name: 'Lamp', pin: 2 }],
-      inputs: [{ name: 'Old', pin: 5 }],
+      outputs: [{ name: 'Lamp', port: 'D4' }],
+      inputs: [{ name: 'Old', port: 'D5' }],
     });
     await first.platform.shutdown();
     const cached = first.api.registered;
 
-    const ctx = await start({ outputs: [{ name: 'Renamed lamp', pin: 2, type: 'outlet' }] }, { cached });
+    const ctx = await start({ outputs: [{ name: 'Renamed lamp', port: 'D4', type: 'outlet' }] }, { cached });
     platform = ctx.platform;
     assert.deepEqual(ctx.api.registered, []);
     assert.deepEqual(ctx.api.unregistered.map((a) => a.displayName), ['Old']);
@@ -221,25 +364,41 @@ describe('PifaceDigitalPlatform', () => {
     assert.ok(lamp.getService(Service.Outlet));
   });
 
-  it('keeps cached accessories when SPI cannot be opened', async () => {
-    const first = await start({ outputs: [{ name: 'Lamp', pin: 2 }] });
+  it('keeps cached accessories when I2C cannot be opened', async () => {
+    const first = await start({ outputs: [{ name: 'Lamp', port: 'D4' }] });
     await first.platform.shutdown();
 
     const api = new FakeApi();
     const log = recordingLog();
-    PifaceDigitalPlatform.openTransport = async () => { throw new Error('no /dev/spidev0.0'); };
-    platform = new PifaceDigitalPlatform(log, { outputs: [{ name: 'Lamp', pin: 2 }] }, api);
+    GrovePiPlatform.openTransport = async () => { throw new Error('no /dev/i2c-1'); };
+    platform = new GrovePiPlatform(log, { outputs: [{ name: 'Lamp', port: 'D4' }] }, api);
     first.api.registered.forEach((acc) => platform.configureAccessory(acc));
     api.emit('didFinishLaunching');
     await platform.ready;
     assert.deepEqual(api.unregistered, []);
-    assert.match(log.lines.join('\n'), /setup failed: no \/dev\/spidev0.0/);
+    assert.match(log.lines.join('\n'), /setup failed: no \/dev\/i2c-1/);
   });
 
-  it('skips the accessories of a missing board', async () => {
-    const ctx = await start({ outputs: [{ name: 'A', pin: 0 }, { name: 'B', pin: 0, board: 1 }] });
+  it('keeps cached accessories when the GrovePi does not answer', async () => {
+    const ctx = await start({ outputs: [{ name: 'Lamp', port: 'D4' }] }, { bus: new FakeI2c() });
     platform = ctx.platform;
-    assert.deepEqual(ctx.api.registered.map((a) => a.displayName), ['A']);
-    assert.match(ctx.log.lines.join('\n'), /B: skipped, board 1 is not available/);
+    assert.deepEqual(ctx.api.registered, []);
+    assert.match(ctx.log.lines.join('\n'), /No GrovePi answering at I2C address 0x04/);
+  });
+
+  it('warns about an old firmware', async () => {
+    const ctx = await start({ outputs: [{ name: 'Lamp', port: 'D4' }] }, { bus: FakeI2c.withGrovePi({ version: [1, 2, 2] }) });
+    platform = ctx.platform;
+    assert.match(ctx.log.lines.join('\n'), /firmware 1\.2\.2 is old/);
+    await characteristic(ctx, 'Lamp', Service.Switch, Characteristic.On).handleSetRequest(true);
+    assert.equal(ctx.fake.outputs.get(4), 1);
+  });
+});
+
+describe('thermistorToCelsius', () => {
+  it('converts the Grove temperature sensor reading', () => {
+    assert.equal(thermistorToCelsius(512, 4250), 25);
+    assert.ok(thermistorToCelsius(600, 4250) > 25);
+    assert.throws(() => thermistorToCelsius(0, 4250), /out of range/);
   });
 });

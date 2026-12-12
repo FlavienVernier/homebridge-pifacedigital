@@ -1,24 +1,28 @@
+import { PwmOutput } from '../outputs.js';
+
 /**
- * A PiFace output (relay or open-collector output) exposed as a switch,
- * outlet, light bulb or fan. Optional auto-off turns it into a pulse
- * (gate opener, door strike, bell...).
+ * A GrovePi output (relay, LED, buzzer...) exposed as a switch, outlet,
+ * light bulb or fan, or a PWM output exposed as a dimmable light.
+ * Optional auto-off turns it into a pulse (gate opener, door strike, bell...).
  */
 export class OutputAccessory {
   #timer = null;
+  /** Called after each change, set by the platform (LCD). */
+  onStatusChange = () => {};
 
   /**
-   * @param {object} platform  the PifaceDigitalPlatform (log, api)
+   * @param {object} platform  the GrovePiPlatform (log, api)
    * @param {object} accessory PlatformAccessory
    * @param {object} entry     normalised output config
-   * @param {import('../piface-board.js').PifaceBoard} board
+   * @param {import('../outputs.js').DigitalOutput|PwmOutput} output
    */
-  constructor(platform, accessory, entry, board) {
+  constructor(platform, accessory, entry, output) {
     const { Service, Characteristic } = platform.api.hap;
     this.platform = platform;
     this.log = platform.log;
     this.accessory = accessory;
     this.entry = entry;
-    this.board = board;
+    this.output = output;
     this.Characteristic = Characteristic;
 
     const types = {
@@ -26,50 +30,74 @@ export class OutputAccessory {
       outlet: Service.Outlet,
       lightbulb: Service.Lightbulb,
       fan: Service.Fan,
+      dimmer: Service.Lightbulb,
     };
     const ServiceType = types[entry.type];
 
     // The type may have changed since the accessory was cached.
-    for (const [type, OtherService] of Object.entries(types)) {
-      const stale = type !== entry.type && accessory.getService(OtherService);
+    for (const OtherService of new Set(Object.values(types))) {
+      const stale = OtherService !== ServiceType && accessory.getService(OtherService);
       if (stale) {
         accessory.removeService(stale);
       }
     }
 
     accessory.getService(Service.AccessoryInformation)
-      .setCharacteristic(Characteristic.Manufacturer, 'PiFace')
-      .setCharacteristic(Characteristic.Model, `PiFace Digital output (${entry.type})`)
-      .setCharacteristic(Characteristic.SerialNumber, `board${entry.board}-out${entry.pin}`);
+      .setCharacteristic(Characteristic.Manufacturer, 'Seeed / Dexter Industries')
+      .setCharacteristic(Characteristic.Model, `GrovePi output (${entry.type})`)
+      .setCharacteristic(Characteristic.SerialNumber, `${entry.port}-out`);
 
     this.service = accessory.getService(ServiceType) ?? accessory.addService(ServiceType, entry.name);
     this.service.setCharacteristic(Characteristic.Name, entry.name);
     this.service.getCharacteristic(Characteristic.On)
-      .onGet(() => this.board.getOutput(entry.pin))
+      .onGet(() => this.output.on)
       .onSet((value) => this.set(Boolean(value)));
+
+    if (output instanceof PwmOutput) {
+      this.service.getCharacteristic(Characteristic.Brightness)
+        .onGet(() => this.output.brightness)
+        .onSet((value) => this.setBrightness(Number(value)));
+    } else if (this.service.testCharacteristic(Characteristic.Brightness)) {
+      this.service.removeCharacteristic(this.service.getCharacteristic(Characteristic.Brightness));
+    }
   }
 
-  /** Called once the board is ready. */
+  /** Called once the output is ready. */
   async init() {
     // An auto-off timer does not survive a restart: switch the output off.
-    if (this.entry.autoOff > 0 && this.board.getOutput(this.entry.pin)) {
+    if (this.entry.autoOff > 0 && this.output.on) {
       this.log.info(`${this.entry.name}: was left on, switching it off (auto-off).`);
       await this.set(false).catch(() => {});
     }
-    this.service.updateCharacteristic(this.Characteristic.On, this.board.getOutput(this.entry.pin));
+    this.service.updateCharacteristic(this.Characteristic.On, this.output.on);
+    if (this.output instanceof PwmOutput) {
+      this.service.updateCharacteristic(this.Characteristic.Brightness, this.output.brightness);
+    }
+  }
+
+  #failure(action, error) {
+    this.log.error(`${this.entry.name}: unable to ${action}: ${error.message}`);
+    const { HapStatusError, HAPStatus } = this.platform.api.hap;
+    return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  }
+
+  #save() {
+    if (this.output instanceof PwmOutput) {
+      this.accessory.context.saved = { on: this.output.on, brightness: this.output.brightness };
+    }
   }
 
   async set(on) {
     clearTimeout(this.#timer);
     this.#timer = null;
     try {
-      await this.board.setOutput(this.entry.pin, on);
+      await this.output.set(on);
     } catch (error) {
-      this.log.error(`${this.entry.name}: unable to switch ${on ? 'on' : 'off'}: ${error.message}`);
-      const { HapStatusError, HAPStatus } = this.platform.api.hap;
-      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      throw this.#failure(`switch ${on ? 'on' : 'off'}`, error);
     }
     this.log.info(`${this.entry.name}: ${on ? 'on' : 'off'}`);
+    this.#save();
+    this.onStatusChange();
 
     if (on && this.entry.autoOff > 0) {
       this.#timer = setTimeout(() => {
@@ -79,6 +107,28 @@ export class OutputAccessory {
           .catch(() => {});
       }, this.entry.autoOff * 1000);
     }
+  }
+
+  async setBrightness(brightness) {
+    try {
+      await this.output.setBrightness(brightness);
+    } catch (error) {
+      throw this.#failure('set the brightness', error);
+    }
+    this.log.info(`${this.entry.name}: brightness ${brightness} %`);
+    if (brightness <= 0) {
+      this.service.updateCharacteristic(this.Characteristic.On, false);
+    }
+    this.#save();
+    this.onStatusChange();
+  }
+
+  /** Text for the LCD. */
+  statusText(t) {
+    if (!this.output.on) {
+      return t.off;
+    }
+    return this.output instanceof PwmOutput ? `${t.on} ${Math.round(this.output.brightness)}%` : t.on;
   }
 
   dispose() {

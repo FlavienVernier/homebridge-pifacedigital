@@ -1,8 +1,8 @@
 {
-  "name": "homebridge-pifacedigital",
-  "displayName": "PiFace Digital",
-  "version": "2.0.0",
-  "description": "Homebridge plugin exposing the inputs and outputs of a PiFace Digital board on a Raspberry Pi to Apple Home.",
+  "name": "homebridge-grovepi",
+  "displayName": "GrovePi",
+  "version": "1.0.0",
+  "description": "Homebridge plugin exposing the Grove modules of a GrovePi+, GrovePi Zero or GrovePi on a Raspberry Pi to Apple Home (relays, LEDs, buttons, sensors, LCD RGB Backlight).",
   "type": "module",
   "main": "src/index.js",
   "files": [
@@ -16,20 +16,24 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/FlavienVernier/homebridge-pifacedigital.git"
+    "url": "git+https://github.com/FlavienVernier/homebridge-grovepi.git"
   },
   "bugs": {
-    "url": "https://github.com/FlavienVernier/homebridge-pifacedigital/issues"
+    "url": "https://github.com/FlavienVernier/homebridge-grovepi/issues"
   },
-  "homepage": "https://github.com/FlavienVernier/homebridge-pifacedigital#readme",
+  "homepage": "https://github.com/FlavienVernier/homebridge-grovepi#readme",
   "keywords": [
     "homebridge-plugin",
     "homekit",
-    "pifacedigital",
-    "piface",
+    "grovepi",
+    "grovepi+",
+    "grovepi-zero",
+    "grove",
+    "seeed",
+    "dexter-industries",
     "raspberry-pi",
-    "mcp23s17",
-    "spi"
+    "i2c",
+    "lcd"
   ],
   "author": "FlavienVernier",
   "license": "MIT",
@@ -41,7 +45,7 @@
     "homebridge": "^1.8.0 || ^2.0.0"
   },
   "dependencies": {
-    "spi-device": "^3.1.2"
+    "i2c-bus": "^5.2.3"
   },
   "devDependencies": {
     "@homebridge/hap-nodejs": "^2.3.1"

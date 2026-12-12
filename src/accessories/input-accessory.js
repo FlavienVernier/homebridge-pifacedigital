@@ -4,19 +4,24 @@ export const DOUBLE_PRESS_MS = 400;
 export const LONG_PRESS_MS = 1000;
 
 /**
- * A PiFace input exposed as a sensor (contact, motion, occupancy, leak) or as
- * a stateless button with single, double and long press.
+ * A GrovePi input exposed as a sensor (contact, motion, occupancy, leak) or
+ * as a stateless button with single, double and long press.
  *
- * "Active" means the input is connected to ground (switch closed / button
- * pressed), after applying the optional `invert`.
+ * "Active" means: digital input high (Grove button pressed, PIR triggered,
+ * magnetic switch closed...), analog value above the threshold, or object
+ * closer than the threshold for the ultrasonic ranger; then `invert` is
+ * applied.
  */
 export class InputAccessory {
   #singleTimer = null;
   #longTimer = null;
   #consumed = false;
+  #lastEvent = null;
+  /** Called after each change, set by the platform (LCD). */
+  onStatusChange = () => {};
 
   /**
-   * @param {object} platform  the PifaceDigitalPlatform (log, api)
+   * @param {object} platform  the GrovePiPlatform (log, api)
    * @param {object} accessory PlatformAccessory
    * @param {object} entry     normalised input config
    * @param {() => boolean} readActive  returns the current debounced, non-inverted input state
@@ -27,7 +32,7 @@ export class InputAccessory {
     this.accessory = accessory;
     this.entry = entry;
     this.Characteristic = Characteristic;
-    this.readActive = () => readActive() !== entry.invert;
+    this.readActive = () => (readActive() === true) !== entry.invert;
 
     const C = Characteristic;
     const kinds = {
@@ -67,9 +72,9 @@ export class InputAccessory {
     }
 
     accessory.getService(Service.AccessoryInformation)
-      .setCharacteristic(C.Manufacturer, 'PiFace')
-      .setCharacteristic(C.Model, `PiFace Digital input (${entry.type})`)
-      .setCharacteristic(C.SerialNumber, `board${entry.board}-in${entry.pin}`);
+      .setCharacteristic(C.Manufacturer, 'Seeed / Dexter Industries')
+      .setCharacteristic(C.Model, `GrovePi ${entry.source} input (${entry.type})`)
+      .setCharacteristic(C.SerialNumber, `${entry.port}-in`);
 
     this.service = accessory.getService(this.kind.service) ?? accessory.addService(this.kind.service, entry.name);
     this.service.setCharacteristic(C.Name, entry.name);
@@ -96,6 +101,7 @@ export class InputAccessory {
     this.log.debug(`${this.entry.name}: ${active ? 'active' : 'inactive'}`);
     if (this.kind.value) {
       this.service.updateCharacteristic(this.kind.characteristic, this.kind.value(active));
+      this.onStatusChange();
     } else if (active) {
       this.#pressed();
     } else {
@@ -103,9 +109,19 @@ export class InputAccessory {
     }
   }
 
+  /** Text for the LCD. */
+  statusText(t) {
+    if (this.entry.type === 'button') {
+      return this.#lastEvent ? t[this.#lastEvent] : '-';
+    }
+    return t[this.entry.type][this.readActive() ? 1 : 0];
+  }
+
   #emit(event, label) {
-    this.log.info(`${this.entry.name}: ${label}`);
+    this.log.info(`${this.entry.name}: ${label} press`);
+    this.#lastEvent = label;
     this.service.getCharacteristic(this.Characteristic.ProgrammableSwitchEvent).sendEventNotification(event);
+    this.onStatusChange();
   }
 
   #pressed() {
@@ -114,14 +130,14 @@ export class InputAccessory {
       clearTimeout(this.#singleTimer);
       this.#singleTimer = null;
       this.#consumed = true;
-      this.#emit(E.DOUBLE_PRESS, 'double press');
+      this.#emit(E.DOUBLE_PRESS, 'double');
       return;
     }
     this.#consumed = false;
     this.#longTimer = setTimeout(() => {
       this.#longTimer = null;
       this.#consumed = true;
-      this.#emit(E.LONG_PRESS, 'long press');
+      this.#emit(E.LONG_PRESS, 'long');
     }, LONG_PRESS_MS);
   }
 
@@ -135,7 +151,7 @@ export class InputAccessory {
     }
     this.#singleTimer = setTimeout(() => {
       this.#singleTimer = null;
-      this.#emit(E.SINGLE_PRESS, 'single press');
+      this.#emit(E.SINGLE_PRESS, 'single');
     }, DOUBLE_PRESS_MS);
   }
 

@@ -1,38 +1,69 @@
-# homebridge-pifacedigital
+# homebridge-grovepi
 
-Plugin [Homebridge](https://homebridge.io) qui expose les entrées et sorties d'une carte
-[PiFace Digital](http://www.piface.org.uk/products/piface_digital/) (1 ou 2) branchée sur un
-Raspberry Pi, pour les piloter depuis l'app Maison d'Apple.
+Plugin [Homebridge](https://homebridge.io) qui expose les modules Grove branchés sur une carte
+**GrovePi+**, **GrovePi Zero** ou **GrovePi** (première version) posée sur un Raspberry Pi, pour
+les piloter depuis l'app Maison d'Apple. Le Raspberry Pi sert de pont (*bridge*) HomeKit.
 
-- **Sorties** (0 à 7, les sorties 0 et 1 commandent les deux relais) : interrupteur, prise,
-  lampe ou ventilateur. Option *auto-off* pour faire une impulsion (portail, gâche, sonnette...).
-- **Entrées** (0 à 7, les entrées 0 à 3 sont aussi les 4 boutons de la carte) : capteur de
-  contact (porte, fenêtre), de mouvement, de présence, de fuite d'eau, ou bouton avec appui
-  simple, double et long, utilisable dans les automatisations.
-- Jusqu'à 4 cartes sur le même port SPI (adresses 0 à 3 réglées par les cavaliers JP1/JP2).
-- Configuration depuis l'interface web de Homebridge.
-- Pilote SPI écrit en JavaScript : plus de script Python ni de bibliothèque `pifacedigitalio`.
-- Au redémarrage de Homebridge, les sorties gardent leur état (pas de claquement des relais).
+> **État :** réécriture complète, testée uniquement avec une carte simulée. Elle n'a pas
+> encore été essayée sur du vrai matériel.
+
+## Ce que le plugin sait faire
+
+| Module Grove | Dans l'app Maison | Section |
+|---|---|---|
+| Relais, LED, buzzer, toute sortie tout-ou-rien | Interrupteur, prise, lampe ou ventilateur, avec *auto-off* (impulsion de portail, gâche, sonnette...) | `outputs` |
+| LED sur D3, D5 ou D6 (PWM) | Lampe à intensité variable | `outputs` (`dimmer`) |
+| Bouton, capteur tactile, PIR, interrupteur magnétique, inclinaison... | Contact, mouvement, présence, fuite, ou bouton (appui simple, double, long) | `inputs` |
+| Capteur analogique (son, lumière, eau, humidité du sol, potentiomètre...) | Pareil, actif au-dessus d'un seuil | `inputs` (`analog`) |
+| Télémètre à ultrasons | Présence ou mouvement quand un objet est plus près qu'un seuil | `inputs` (`ultrasonic`) |
+| Température et humidité DHT11 (bleu) / DHT22 (blanc, *pro*) | Thermomètre + hygromètre | `sensors` |
+| Capteur de température analogique | Thermomètre | `sensors` (`temperature`) |
+| Capteur de lumière | Capteur de luminosité (lux approximatifs) | `sensors` (`light`) |
+| **LCD RGB Backlight** (port I²C) | Lampe de couleur pour le rétroéclairage ; l'écran affiche l'état des autres accessoires | `lcd` |
+
+L'écran LCD n'a pas d'équivalent dans HomeKit. Son rétroéclairage apparaît comme une lampe de
+couleur (allumer, éteindre, intensité, couleur), et l'écran affiche à tour de rôle chaque
+accessoire : son nom sur la première ligne, son état sur la seconde (« Porte » / « Fermé »,
+« Salon » / « 21.5°C 48% »...). Quand un accessoire change, sa page s'affiche aussitôt.
+
+Au redémarrage de Homebridge, les sorties gardent leur état (pas de claquement des relais), sauf
+celles qui ont un *auto-off*, qui sont coupées.
+
+## Cartes et ports
+
+Les ports s'écrivent comme sur la carte. Un port `A0`..`A2` peut aussi servir de port numérique.
+
+| Carte (`model`) | Ports numériques | Ports analogiques | PWM (`dimmer`) |
+|---|---|---|---|
+| GrovePi+ (`grovepi+`, par défaut) | D2 à D8 | A0, A1, A2 | D3, D5, D6 |
+| GrovePi Zero (`grovepi0`) | D3 | A0, A1, A2 | D3 |
+| GrovePi (`grovepi`) | D2 à D8 | A0, A1, A2 | D3, D5, D6 |
+
+Les ports I²C de la carte sont reliés directement au bus I²C du Raspberry Pi : l'écran LCD y est
+piloté sans passer par le microcontrôleur de la GrovePi.
 
 ## Matériel et logiciels visés
 
 | | Version |
 |---|---|
-| Raspberry Pi | 3, 4 ou 5 (Zero 2 W possible) |
+| Raspberry Pi | 3, 4 ou 5 (Zero 2 W avec la GrovePi Zero) |
 | Système | Raspberry Pi OS récent (Trixie, 32 ou 64 bits ; Bookworm fonctionne aussi) |
 | Homebridge | 2.x (1.8 et plus accepté) |
 | Node.js | 22.12+, 24 ou 26 (installé avec Homebridge) |
+| Firmware GrovePi | 1.4 conseillé ; 1.2.x et 1.3 fonctionnent, plus lentement |
 
 ## Installation
 
-### 1. Activer le SPI
+### 1. Activer l'I²C
 
 ```sh
-sudo raspi-config nonint do_spi 0
+sudo raspi-config nonint do_i2c 0
+sudo apt install -y i2c-tools
 sudo reboot
 ```
 
-Après redémarrage, `ls /dev/spidev0.*` doit afficher `/dev/spidev0.0` et `/dev/spidev0.1`.
+Après redémarrage, `i2cdetect -y 1` doit afficher `04` (la GrovePi), et `3e` et `62` (ou `30`)
+si l'écran LCD est branché.
 
 ### 2. Installer Homebridge
 
@@ -40,16 +71,16 @@ Suivre le guide officiel
 [Install Homebridge on Raspberry Pi OS](https://github.com/homebridge/homebridge/wiki/Install-Homebridge-on-Raspbian)
 (paquet `apt`, qui installe aussi Node.js et l'interface web sur le port 8581).
 
-Le plugin utilise un module natif (`spi-device`) compilé à l'installation :
+Le plugin utilise un module natif (`i2c-bus`) compilé à l'installation :
 
 ```sh
 sudo apt install -y build-essential python3
 ```
 
-Donner accès au SPI à l'utilisateur `homebridge` :
+Donner accès à l'I²C à l'utilisateur `homebridge` :
 
 ```sh
-sudo usermod -aG spi,gpio homebridge
+sudo usermod -aG i2c homebridge
 sudo hb-service restart
 ```
 
@@ -60,45 +91,60 @@ Tant que le plugin n'est pas publié sur npm, l'installer depuis la branche `dev
 ```sh
 sudo hb-shell
 cd /var/lib/homebridge
-npm install github:FlavienVernier/homebridge-pifacedigital#dev
+npm install github:FlavienVernier/homebridge-grovepi#dev
 exit
 sudo hb-service restart
 ```
 
 ## Configuration
 
-Depuis l'interface web : *Plugins* › *PiFace Digital* › *Paramètres*. Ou directement dans
-`config.json` :
+Depuis l'interface web : *Plugins* › *GrovePi* › *Paramètres*. Ou directement dans
+`config.json`, par exemple avec un relais, un bouton, un capteur DHT et l'écran :
 
 ```json
 {
   "platforms": [
     {
-      "platform": "PifaceDigital",
-      "name": "PiFace Digital",
+      "platform": "GrovePi",
+      "name": "GrovePi",
+      "model": "grovepi+",
       "outputs": [
-        { "name": "Portail", "pin": 0, "type": "switch", "autoOff": 0.5 },
-        { "name": "Arrosage", "pin": 1, "type": "outlet" },
-        { "name": "Lumière garage", "pin": 2, "type": "lightbulb" }
+        { "name": "Portail", "port": "D4", "type": "switch", "autoOff": 0.5 },
+        { "name": "Veilleuse", "port": "D5", "type": "dimmer" }
       ],
       "inputs": [
-        { "name": "Porte garage", "pin": 0, "type": "contact" },
-        { "name": "Détecteur couloir", "pin": 4, "type": "motion" },
-        { "name": "Bouton entrée", "pin": 3, "type": "button" }
-      ]
+        { "name": "Sonnette", "port": "D2", "type": "button" },
+        { "name": "Couloir", "port": "D8", "type": "motion" },
+        { "name": "Bruit", "port": "A0", "type": "occupancy", "threshold": 400 }
+      ],
+      "sensors": [
+        { "name": "Salon", "port": "D7", "type": "dht11" }
+      ],
+      "lcd": { "enabled": true, "name": "Écran", "rotate": 5 }
     }
   ]
 }
 ```
+
+Avec une GrovePi Zero, seuls `D3`, `A0`, `A1` et `A2` existent : par exemple le relais sur `D3`
+et un bouton sur `A0` avec `"source": "digital"`.
+
+### Général
+
+| Champ | Défaut | Description |
+|---|---|---|
+| `model` | `grovepi+` | `grovepi+`, `grovepi0` (GrovePi Zero) ou `grovepi` |
+| `pollInterval` | `100` | Lecture des entrées numériques, en ms (20 à 1000) |
+| `analogInterval` | `1000` | Lecture des entrées analogiques et ultrasons, en ms |
+| `i2cBus` | `1` | Bus I²C (`/dev/i2c-<n>`) |
 
 ### Sorties (`outputs`)
 
 | Champ | Défaut | Description |
 |---|---|---|
 | `name` | | Nom dans l'app Maison (obligatoire) |
-| `pin` | | Numéro de sortie, 0 à 7 (obligatoire). 0 et 1 = relais |
-| `board` | `0` | Adresse de la carte, 0 à 3 |
-| `type` | `switch` | `switch`, `outlet`, `lightbulb` ou `fan` |
+| `port` | | Port Grove, ex. `D4` (obligatoire) |
+| `type` | `switch` | `switch`, `outlet`, `lightbulb`, `fan`, ou `dimmer` (PWM, ports D3, D5, D6) |
 | `autoOff` | `0` | Coupe la sortie après ce délai en secondes (décimales acceptées). 0 = reste allumée |
 
 ### Entrées (`inputs`)
@@ -106,38 +152,67 @@ Depuis l'interface web : *Plugins* › *PiFace Digital* › *Paramètres*. Ou di
 | Champ | Défaut | Description |
 |---|---|---|
 | `name` | | Nom dans l'app Maison (obligatoire) |
-| `pin` | | Numéro d'entrée, 0 à 7 (obligatoire). 0 à 3 = boutons de la carte |
-| `board` | `0` | Adresse de la carte, 0 à 3 |
+| `port` | | Port Grove (obligatoire) |
 | `type` | `contact` | `contact`, `motion`, `occupancy`, `leak` ou `button` |
+| `source` | `digital` sur un port D, `analog` sur un port A | `digital`, `analog` ou `ultrasonic` |
+| `threshold` | `512` (analogique), `50` cm (ultrasons) | Seuil d'activation |
+| `hysteresis` | `20` (analogique), `5` cm (ultrasons) | Marge avant de redevenir inactif, pour éviter les oscillations |
 | `invert` | `false` | Inverse l'état |
-| `debounce` | `20` | Anti-rebond en millisecondes |
+| `debounce` | `20` ms (numérique), `0` sinon | Anti-rebond |
 
-Une entrée est **active** quand elle est reliée à la masse (contact fermé, bouton appuyé).
-Pour un capteur de contact, actif = « fermé ». Avec `invert`, c'est l'inverse.
+Une entrée est **active** quand elle est à l'état haut (bouton appuyé, PIR déclenché...), quand
+la valeur analogique dépasse le seuil, ou quand un objet est plus près que le seuil pour les
+ultrasons. Pour un capteur de contact, actif = « fermé ». Avec `invert`, c'est l'inverse.
 
 Un bouton (`button`) envoie un appui simple, double (deux appuis en moins de 0,4 s) ou long
-(maintenu plus d'1 s).
+(maintenu plus d'1 s), utilisables dans les automatisations.
 
-### Réglages avancés
+### Capteurs (`sensors`)
 
 | Champ | Défaut | Description |
 |---|---|---|
-| `pollInterval` | `50` | Intervalle de lecture des entrées, en ms (10 à 1000) |
-| `spiBus` | `0` | Bus SPI (`/dev/spidev<bus>.x`) |
-| `spiChipSelect` | `0` | Chip select (`/dev/spidevx.<cs>`), 0 sauf si la carte est câblée sur CE1 |
-| `spiSpeedHz` | `1000000` | Fréquence SPI |
+| `name` | | Nom dans l'app Maison (obligatoire) |
+| `port` | | Port Grove (obligatoire). Port A pour `temperature` et `light` |
+| `type` | `dht11` | `dht11`, `dht22`, `dht21`, `am2301`, `temperature` ou `light` |
+| `interval` | `30` s (DHT), `5` s sinon | Intervalle de lecture. 3 s minimum pour un DHT |
+| `maxLux` | `1000` | `light` : le capteur n'est pas étalonné, sa valeur 0–1023 est ramenée à 0–`maxLux` lux |
+| `bValue` | `4250` | `temperature` : coefficient B de la thermistance (3975 pour le capteur v1.0) |
 
-Les accessoires sont identifiés par carte + numéro de broche : on peut les renommer dans la
-configuration sans perdre leur pièce ni les automatisations dans l'app Maison.
+### Écran LCD RGB Backlight (`lcd`)
+
+| Champ | Défaut | Description |
+|---|---|---|
+| `enabled` | `false` | Mettre à `true` si l'écran est branché sur un port I²C |
+| `name` | `Écran` | Nom du rétroéclairage dans l'app Maison |
+| `rotate` | `5` | Change de page toutes les N secondes. 0 = affiche seulement le dernier changement |
+| `language` | `fr` | Langue des états affichés : `fr` ou `en` |
+| `title` | `GrovePi` | Texte affiché quand aucun autre accessoire n'est configuré |
+
+Les écrans v1 à v4 (rétroéclairage en `0x62`) et v5 (`0x30`) sont reconnus automatiquement.
+L'écran ne connaît pas les accents : « Éteint » s'affiche « Eteint ».
+
+Les accessoires sont identifiés par leur port : on peut les renommer dans la configuration sans
+perdre leur pièce ni les automatisations dans l'app Maison.
 
 ## Dépannage
 
-- **`Unable to open /dev/spidev0.0`** : le SPI n'est pas activé, ou l'utilisateur `homebridge`
-  n'est pas dans le groupe `spi` (voir l'étape 1 et 2, puis redémarrer Homebridge).
-- **`No PiFace Digital found at hardware address N`** : la carte est mal enfoncée, ou ses
-  cavaliers JP1/JP2 ne correspondent pas au champ `board`.
-- **`Unable to load the "spi-device" module`** : le module natif n'a pas été compilé ;
-  installer `build-essential` puis réinstaller le plugin.
+- **`Unable to open /dev/i2c-1`** : l'I²C n'est pas activé, ou l'utilisateur `homebridge` n'est
+  pas dans le groupe `i2c` (voir les étapes 1 et 2, puis redémarrer Homebridge).
+- **`No GrovePi answering at I2C address 0x04`** : la carte est mal enfoncée, ou n'est pas
+  alimentée. `i2cdetect -y 1` doit afficher `04`.
+- **`GrovePi firmware 1.2.x is old`** : tout fonctionne, mais chaque lecture attend 100 ms.
+  Mettre à jour le firmware en 1.4 avec le script `Firmware/firmware_update.sh` du dépôt
+  [DexterInd/GrovePi](https://github.com/DexterInd/GrovePi/tree/master/Firmware).
+- **Erreurs I²C fréquentes (`Remote I/O error`)** : le microcontrôleur de la GrovePi étire
+  l'horloge I²C, ce que le contrôleur I²C du Raspberry Pi 3 gère mal. La bibliothèque officielle
+  contourne le problème avec un bus I²C logiciel. On peut faire pareil : dans
+  `/boot/firmware/config.txt`, remplacer `dtparam=i2c_arm=on` par
+  `dtoverlay=i2c-gpio,bus=3,i2c_gpio_sda=2,i2c_gpio_scl=3`, redémarrer, puis mettre
+  `"i2cBus": 3` dans la configuration (et `i2cdetect -y 3` pour vérifier).
+- **Un capteur DHT affiche « Ne répond pas »** : vérifier le type (`dht11` pour le bleu, `dht22`
+  pour le blanc) et le port. Une lecture ratée de temps en temps est normale avec ces capteurs.
+- **`Unable to load the "i2c-bus" module`** : le module natif n'a pas été compilé ; installer
+  `build-essential` puis réinstaller le plugin.
 
 ## Développement
 
@@ -146,14 +221,16 @@ npm install
 npm test
 ```
 
-Les tests tournent sans Raspberry Pi : ils simulent la puce MCP23S17 de la carte.
+Les tests tournent sans Raspberry Pi : ils simulent le bus I²C, le firmware de la GrovePi
+(1.4 et 1.2) et l'écran LCD.
 
 Le code est organisé ainsi :
 
-- `src/spi.js` : accès à `/dev/spidev*`
-- `src/mcp23s17.js` : registres de la puce MCP23S17
-- `src/piface-board.js` : une carte PiFace Digital (port A = sorties, port B = entrées)
-- `src/piface-controller.js` : lecture périodique des entrées et anti-rebond
+- `src/i2c.js` : accès à `/dev/i2c-*`
+- `src/grovepi.js` : protocole du firmware GrovePi (commandes de 4 octets à l'adresse 0x04)
+- `src/lcd.js` : écran LCD RGB Backlight (texte en 0x3E, rétroéclairage en 0x62 ou 0x30)
+- `src/grovepi-controller.js` : lecture périodique des entrées et capteurs, seuils, anti-rebond
+- `src/outputs.js` : sorties numériques et PWM
 - `src/platform.js` et `src/accessories/` : intégration Homebridge / HomeKit
 
 ## Licence

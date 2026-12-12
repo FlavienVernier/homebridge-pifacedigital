@@ -1,24 +1,44 @@
 import { InputAccessory } from './accessories/input-accessory.js';
+import { LcdAccessory } from './accessories/lcd-accessory.js';
 import { OutputAccessory } from './accessories/output-accessory.js';
+import { SensorAccessory } from './accessories/sensor-accessory.js';
 import { normalizeConfig } from './config.js';
-import { PifaceController } from './piface-controller.js';
-import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
-import { openSpi } from './spi.js';
+import { GrovePi } from './grovepi.js';
+import { GrovePiController, thresholdMap } from './grovepi-controller.js';
+import { openI2c } from './i2c.js';
+import { RgbLcd } from './lcd.js';
+import { DigitalOutput, PwmOutput } from './outputs.js';
+import { sleep } from './serial-queue.js';
+import { MODELS, PLATFORM_NAME, PLUGIN_NAME, analogChannel, digitalPin } from './settings.js';
+
+/** Grove temperature sensor (thermistor) reading -> °C. */
+export function thermistorToCelsius(raw, bValue) {
+  if (raw <= 0 || raw >= 1023) {
+    throw new Error(`temperature sensor out of range (raw ${raw})`);
+  }
+  const resistance = (1023 - raw) * 10_000 / raw;
+  const celsius = 1 / (Math.log(resistance / 10_000) / bValue + 1 / 298.15) - 273.15;
+  return Math.round(celsius * 10) / 10;
+}
 
 /**
- * Dynamic platform: one HomeKit accessory per configured input or output.
- * Accessories are keyed by board + pin, so renaming one in the config keeps
- * its HomeKit room and automations.
+ * Dynamic platform: one HomeKit accessory per configured output, input and
+ * sensor, plus one for the LCD. Accessories are keyed by Grove port, so
+ * renaming one in the config keeps its HomeKit room and automations.
  */
-export class PifaceDigitalPlatform {
-  /** Replaced in tests by a fake SPI transport. */
-  static openTransport = openSpi;
+export class GrovePiPlatform {
+  /** Replaced in tests by a fake I²C bus. */
+  static openTransport = openI2c;
+  /** Replaced in tests to skip the protocol delays. */
+  static sleep = sleep;
 
   /** @type {Map<string, object>} uuid -> cached PlatformAccessory */
   cached = new Map();
-  /** @type {(OutputAccessory|InputAccessory)[]} */
+  /** @type {object[]} accessory handlers */
   handlers = [];
   controller = null;
+  display = null;
+  transport = null;
 
   constructor(log, rawConfig, api) {
     this.log = log;
@@ -34,7 +54,7 @@ export class PifaceDigitalPlatform {
     this.ready = new Promise((resolve) => {
       api.on('didFinishLaunching', () => {
         this.setup()
-          .catch((error) => this.log.error(`PiFace Digital setup failed: ${error.message}`))
+          .catch((error) => this.log.error(`GrovePi setup failed: ${error.message}`))
           .finally(resolve);
       });
     });
@@ -46,17 +66,36 @@ export class PifaceDigitalPlatform {
     this.cached.set(accessory.UUID, accessory);
   }
 
-  uuidFor(board, kind, pin) {
-    return this.api.hap.uuid.generate(`${PLATFORM_NAME}:${board}:${kind}:${pin}`);
+  uuidFor(kind, port) {
+    return this.api.hap.uuid.generate(`${PLATFORM_NAME}:${kind}:${port}`);
+  }
+
+  #accessoryFor(entry, kind, port, created, updated) {
+    const uuid = this.uuidFor(kind, port);
+    let accessory = this.cached.get(uuid);
+    if (accessory) {
+      accessory.displayName = entry.name;
+      updated.push(accessory);
+    } else {
+      accessory = new this.api.platformAccessory(entry.name, uuid);
+      created.push(accessory);
+      this.cached.set(uuid, accessory);
+    }
+    accessory.context = { ...accessory.context, kind, port };
+    return accessory;
   }
 
   async setup() {
-    const { outputs, inputs } = this.config;
+    const { outputs, inputs, sensors, lcd } = this.config;
     const entries = [
       ...outputs.map((entry) => ({ ...entry, kind: 'output' })),
       ...inputs.map((entry) => ({ ...entry, kind: 'input' })),
+      ...sensors.map((entry) => ({ ...entry, kind: 'sensor' })),
     ];
-    const wanted = new Set(entries.map((e) => this.uuidFor(e.board, e.kind, e.pin)));
+    const wanted = new Set(entries.map((e) => this.uuidFor(e.kind, e.port)));
+    if (lcd) {
+      wanted.add(this.uuidFor('lcd', 'I2C'));
+    }
 
     // Accessories removed from the config.
     const stale = [...this.cached.values()].filter((acc) => !wanted.has(acc.UUID));
@@ -66,52 +105,23 @@ export class PifaceDigitalPlatform {
       stale.forEach((acc) => this.cached.delete(acc.UUID));
     }
 
-    if (entries.length === 0) {
-      this.log.warn('No input or output configured.');
+    if (entries.length === 0 && !lcd) {
+      this.log.warn('Nothing configured: add outputs, inputs, sensors or the LCD.');
       return;
     }
 
-    const { spiBus, spiChipSelect, spiSpeedHz, pollInterval } = this.config;
-    // If SPI or a board is unavailable we stop here and keep the cached
+    // If I²C or the GrovePi is unavailable we stop here and keep the cached
     // accessories, so HomeKit rooms and automations survive until it is fixed.
-    const transport = await PifaceDigitalPlatform.openTransport({ bus: spiBus, device: spiChipSelect, speedHz: spiSpeedHz });
-    const addresses = [...new Set(entries.map((e) => e.board))].sort();
-    this.controller = new PifaceController({ transport, addresses, pollInterval, log: this.log });
-    const failedBoards = new Set(await this.controller.init());
-
+    this.transport = await GrovePiPlatform.openTransport(this.config.i2cBus);
     const created = [];
     const updated = [];
-    const inputHandlers = new Map();
+    const pages = [];
 
-    for (const entry of entries) {
-      if (failedBoards.has(entry.board)) {
-        this.log.warn(`${entry.name}: skipped, board ${entry.board} is not available.`);
-        continue;
-      }
-      const uuid = this.uuidFor(entry.board, entry.kind, entry.pin);
-      let accessory = this.cached.get(uuid);
-      if (accessory) {
-        accessory.displayName = entry.name;
-        updated.push(accessory);
-      } else {
-        accessory = new this.api.platformAccessory(entry.name, uuid);
-        created.push(accessory);
-        this.cached.set(uuid, accessory);
-      }
-      accessory.context = { board: entry.board, kind: entry.kind, pin: entry.pin };
-
-      const board = this.controller.board(entry.board);
-      if (entry.kind === 'output') {
-        const handler = new OutputAccessory(this, accessory, entry, board);
-        await handler.init();
-        this.handlers.push(handler);
-      } else {
-        const handler = new InputAccessory(this, accessory, entry, () => this.controller.getInput(entry.board, entry.pin));
-        this.controller.setDebounce(entry.board, entry.pin, entry.debounce);
-        handler.init();
-        inputHandlers.set(`${entry.board}:${entry.pin}`, handler);
-        this.handlers.push(handler);
-      }
+    if (entries.length > 0) {
+      await this.#setupGrovePi(entries, created, updated, pages);
+    }
+    if (lcd) {
+      await this.#setupLcd(lcd, created, updated, pages);
     }
 
     if (created.length > 0) {
@@ -120,16 +130,142 @@ export class PifaceDigitalPlatform {
     if (updated.length > 0) {
       this.api.updatePlatformAccessories(updated);
     }
+    this.controller?.start();
+  }
 
-    this.controller.on('input', (address, pin, active) => {
-      inputHandlers.get(`${address}:${pin}`)?.onChange(active);
-    });
-    this.controller.start();
-    this.log.info(`PiFace Digital: ${outputs.length} output(s), ${inputs.length} input(s), polling every ${pollInterval} ms.`);
+  async #setupGrovePi(entries, created, updated, pages) {
+    const { model, pollInterval, analogInterval } = this.config;
+    const grovepi = new GrovePi(this.transport, { sleep: GrovePiPlatform.sleep });
+    try {
+      const version = await grovepi.init();
+      this.log.info(`${MODELS[model].label} found, firmware ${version}.`);
+    } catch (error) {
+      this.log.error(error.message);
+      this.log.warn('The GrovePi accessories are kept but will not work until the board answers.');
+      return;
+    }
+    if (grovepi.legacy) {
+      this.log.warn(
+        `GrovePi firmware ${grovepi.version} is old: it works, but slowly. `
+        + 'Updating it to 1.4 is recommended (see the README).',
+      );
+    }
+
+    const controller = new GrovePiController({ grovepi, pollInterval, log: this.log });
+    this.controller = controller;
+    const later = [];
+
+    for (const entry of entries) {
+      const accessory = this.#accessoryFor(entry, entry.kind, entry.port, created, updated);
+      const id = `${entry.kind}:${entry.port}`;
+      const pin = digitalPin(entry.port);
+      let handler;
+      try {
+        if (entry.kind === 'output') {
+          const output = entry.type === 'dimmer'
+            ? new PwmOutput(grovepi, entry.port, accessory.context.saved)
+            : new DigitalOutput(grovepi, entry.port);
+          await output.init();
+          handler = new OutputAccessory(this, accessory, entry, output);
+          await handler.init();
+        } else if (entry.kind === 'input') {
+          handler = new InputAccessory(this, accessory, entry, () => controller.get(id));
+          if (entry.source === 'digital') {
+            await grovepi.pinMode(pin, 'input');
+            controller.add(id, {
+              label: entry.name,
+              read: () => grovepi.digitalRead(pin),
+              debounce: entry.debounce,
+              initial: false,
+            });
+          } else if (entry.source === 'analog') {
+            const channel = analogChannel(entry.port);
+            controller.add(id, {
+              label: entry.name,
+              read: () => grovepi.analogRead(channel),
+              map: thresholdMap(entry),
+              interval: analogInterval,
+              debounce: entry.debounce,
+              initial: false,
+            });
+          } else {
+            controller.add(id, {
+              label: entry.name,
+              read: () => grovepi.ultrasonicRead(pin),
+              map: thresholdMap({ ...entry, below: true }),
+              interval: analogInterval,
+              debounce: entry.debounce,
+              initial: false,
+            });
+          }
+          later.push(handler);
+        } else {
+          handler = new SensorAccessory(this, accessory, entry, () => controller.get(id));
+          controller.add(id, { label: entry.name, interval: entry.interval * 1000, ...this.#sensorReader(grovepi, entry) });
+          later.push(handler);
+        }
+      } catch (error) {
+        this.log.error(`${entry.name}: unable to set up port ${entry.port}: ${error.message}`);
+        // Do not publish a new accessory without services; a cached one is kept as it is.
+        if (created.includes(accessory)) {
+          created.splice(created.indexOf(accessory), 1);
+          this.cached.delete(accessory.UUID);
+        }
+        continue;
+      }
+      handler.id = id;
+      handler.name = entry.name;
+      this.handlers.push(handler);
+      pages.push(handler);
+    }
+
+    await controller.init();
+    later.forEach((handler) => handler.init());
+
+    const byId = new Map(this.handlers.map((h) => [h.id, h]));
+    controller.on('change', (id, value) => byId.get(id)?.onChange(value));
+
+    const counts = ['output', 'input', 'sensor'].map((kind) => this.handlers.filter((h) => h.id?.startsWith(kind)).length);
+    this.log.info(`GrovePi: ${counts[0]} output(s), ${counts[1]} input(s), ${counts[2]} sensor(s).`);
+  }
+
+  #sensorReader(grovepi, entry) {
+    if (entry.type === 'light') {
+      const channel = analogChannel(entry.port);
+      return { read: async () => Math.round((await grovepi.analogRead(channel)) * entry.maxLux / 1023 * 10) / 10 };
+    }
+    if (entry.type === 'temperature') {
+      const channel = analogChannel(entry.port);
+      return { read: async () => thermistorToCelsius(await grovepi.analogRead(channel), entry.bValue) };
+    }
+    const pin = digitalPin(entry.port);
+    return { read: () => grovepi.dht(pin, entry.type) };
+  }
+
+  async #setupLcd(entry, created, updated, pages) {
+    const lcd = new RgbLcd(this.transport, { sleep: GrovePiPlatform.sleep });
+    try {
+      await lcd.init();
+    } catch (error) {
+      this.log.error(error.message);
+      return;
+    }
+    const accessory = this.#accessoryFor(entry, 'lcd', 'I2C', created, updated);
+    const display = new LcdAccessory(this, accessory, entry, lcd);
+    display.setPages(pages);
+    for (const page of pages) {
+      page.onStatusChange = () => display.show(page);
+    }
+    await display.init();
+    this.display = display;
+    this.handlers.push(display);
+    this.log.info(`LCD ready (backlight controller at 0x${lcd.rgbAddress.toString(16)}).`);
   }
 
   async shutdown() {
     this.handlers.forEach((handler) => handler.dispose());
-    await this.controller?.stop();
+    this.controller?.stop();
+    await this.transport?.close?.();
+    this.transport = null;
   }
 }

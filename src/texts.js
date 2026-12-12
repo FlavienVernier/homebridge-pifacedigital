@@ -1,0 +1,29 @@
+/** Short state texts shown on the LCD (16 characters at most). */
+export const TEXTS = Object.freeze({
+  fr: Object.freeze({
+    on: 'Allumé',
+    off: 'Éteint',
+    contact: ['Ouvert', 'Fermé'],
+    motion: ['Calme', 'Mouvement'],
+    occupancy: ['Absence', 'Présence'],
+    leak: ['Sec', 'FUITE !'],
+    single: 'Appui simple',
+    double: 'Double appui',
+    long: 'Appui long',
+    unknown: '?',
+    noAccessory: 'Aucun accessoire',
+  }),
+  en: Object.freeze({
+    on: 'On',
+    off: 'Off',
+    contact: ['Open', 'Closed'],
+    motion: ['Clear', 'Motion'],
+    occupancy: ['Vacant', 'Occupied'],
+    leak: ['Dry', 'LEAK!'],
+    single: 'Single press',
+    double: 'Double press',
+    long: 'Long press',
+    unknown: '?',
+    noAccessory: 'No accessory',
+  }),
+});

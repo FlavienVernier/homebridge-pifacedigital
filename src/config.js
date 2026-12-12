@@ -1,20 +1,33 @@
-import { MAX_BOARDS, PINS_PER_PORT } from './settings.js';
+import { DHT_TYPES } from './grovepi.js';
+import { MODELS } from './settings.js';
 
-export const OUTPUT_TYPES = Object.freeze(['switch', 'outlet', 'lightbulb', 'fan']);
+export const OUTPUT_TYPES = Object.freeze(['switch', 'outlet', 'lightbulb', 'fan', 'dimmer']);
 export const INPUT_TYPES = Object.freeze(['contact', 'motion', 'occupancy', 'leak', 'button']);
+export const INPUT_SOURCES = Object.freeze(['digital', 'analog', 'ultrasonic']);
+export const SENSOR_TYPES = Object.freeze([...Object.keys(DHT_TYPES), 'temperature', 'light']);
+export const LANGUAGES = Object.freeze(['fr', 'en']);
 
 export const DEFAULTS = Object.freeze({
-  spiBus: 0,
-  spiChipSelect: 0,
-  spiSpeedHz: 1_000_000,
-  pollInterval: 50,
+  model: 'grovepi+',
+  i2cBus: 1,
+  pollInterval: 100,
+  analogInterval: 1000,
   debounce: 20,
+  analogThreshold: 512,
+  analogHysteresis: 20,
+  ultrasonicThreshold: 50,
+  ultrasonicHysteresis: 5,
+  sensorInterval: 30,
+  thermistorB: 4250,
+  maxLux: 1000,
+  lcdRotate: 5,
 });
 
 const isInt = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+const isEmpty = (v) => v === undefined || v === null || v === '';
 
 function intOr(value, fallback, min, max, label, problems) {
-  if (value === undefined || value === null || value === '') {
+  if (isEmpty(value)) {
     return fallback;
   }
   const n = Number(value);
@@ -25,7 +38,28 @@ function intOr(value, fallback, min, max, label, problems) {
   return n;
 }
 
-function checkEntry(raw, kind, index, types, defaultType, problems) {
+function numberOr(value, fallback, min, max, label, problems) {
+  if (isEmpty(value)) {
+    return fallback;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    problems.push(`${label}: ${JSON.stringify(value)} is not a number between ${min} and ${max}, using ${fallback}.`);
+    return fallback;
+  }
+  return n;
+}
+
+function normalizePort(value) {
+  return typeof value === 'string' ? value.trim().toUpperCase() : typeof value === 'number' ? `D${value}` : '';
+}
+
+/**
+ * Common checks: name, port (exists on the board, not used twice), type.
+ * Returns null when the entry must be ignored.
+ */
+function checkEntry(raw, kind, index, types, defaultType, ctx) {
+  const { model, used, problems } = ctx;
   const label = `${kind} #${index + 1}${raw?.name ? ` "${raw.name}"` : ''}`;
   if (typeof raw !== 'object' || raw === null) {
     problems.push(`${label}: ignored, not an object.`);
@@ -36,22 +70,122 @@ function checkEntry(raw, kind, index, types, defaultType, problems) {
     problems.push(`${label}: ignored, "name" is missing.`);
     return null;
   }
-  const pin = Number(raw.pin);
-  if (!isInt(pin, 0, PINS_PER_PORT - 1)) {
-    problems.push(`${label}: ignored, "pin" must be 0..${PINS_PER_PORT - 1}.`);
-    return null;
-  }
-  const board = raw.board === undefined || raw.board === '' ? 0 : Number(raw.board);
-  if (!isInt(board, 0, MAX_BOARDS - 1)) {
-    problems.push(`${label}: ignored, "board" must be 0..${MAX_BOARDS - 1}.`);
-    return null;
-  }
-  const type = raw.type ?? defaultType;
+  const type = isEmpty(raw.type) ? defaultType : String(raw.type).toLowerCase();
   if (!types.includes(type)) {
     problems.push(`${label}: ignored, "type" must be one of ${types.join(', ')}.`);
     return null;
   }
-  return { label, name, pin, board, type };
+  const port = normalizePort(raw.port);
+  if (!model.digital.includes(port)) {
+    problems.push(`${label}: ignored, "port" must be one of ${model.digital.join(', ')} on a ${model.label}.`);
+    return null;
+  }
+  if (used.has(port)) {
+    problems.push(`${label}: ignored, port ${port} is already used by "${used.get(port)}".`);
+    return null;
+  }
+  return { label, name, port, type };
+}
+
+function normalizeOutput(raw, index, ctx) {
+  const base = checkEntry(raw, 'Output', index, OUTPUT_TYPES, 'switch', ctx);
+  if (!base) {
+    return null;
+  }
+  if (base.type === 'dimmer' && !ctx.model.pwm.includes(base.port)) {
+    ctx.problems.push(`${base.label}: ignored, a dimmer needs a PWM port (${ctx.model.pwm.join(', ')}).`);
+    return null;
+  }
+  let autoOff = 0;
+  if (!isEmpty(raw.autoOff)) {
+    autoOff = Number(raw.autoOff);
+    if (!Number.isFinite(autoOff) || autoOff < 0 || autoOff > 86_400) {
+      ctx.problems.push(`${base.label}: "autoOff" must be 0..86400 seconds, auto-off disabled.`);
+      autoOff = 0;
+    }
+  }
+  return { name: base.name, port: base.port, type: base.type, autoOff };
+}
+
+function normalizeInput(raw, index, ctx) {
+  const base = checkEntry(raw, 'Input', index, INPUT_TYPES, 'contact', ctx);
+  if (!base) {
+    return null;
+  }
+  const { model, problems } = ctx;
+  const defaultSource = base.port.startsWith('A') ? 'analog' : 'digital';
+  const source = isEmpty(raw.source) ? defaultSource : String(raw.source).toLowerCase();
+  if (!INPUT_SOURCES.includes(source)) {
+    problems.push(`${base.label}: ignored, "source" must be one of ${INPUT_SOURCES.join(', ')}.`);
+    return null;
+  }
+  if (source === 'analog' && !model.analog.includes(base.port)) {
+    problems.push(`${base.label}: ignored, an analog input needs an analog port (${model.analog.join(', ')}).`);
+    return null;
+  }
+  if (base.type === 'button' && source !== 'digital') {
+    problems.push(`${base.label}: ignored, a button must be a digital input.`);
+    return null;
+  }
+  const entry = {
+    name: base.name,
+    port: base.port,
+    type: base.type,
+    source,
+    invert: raw.invert === true,
+    debounce: intOr(raw.debounce, source === 'digital' ? DEFAULTS.debounce : 0, 0, 5000, `${base.label} debounce`, problems),
+  };
+  if (source === 'analog') {
+    entry.threshold = intOr(raw.threshold, DEFAULTS.analogThreshold, 0, 1023, `${base.label} threshold`, problems);
+    entry.hysteresis = intOr(raw.hysteresis, DEFAULTS.analogHysteresis, 0, 1023, `${base.label} hysteresis`, problems);
+  } else if (source === 'ultrasonic') {
+    entry.threshold = intOr(raw.threshold, DEFAULTS.ultrasonicThreshold, 2, 500, `${base.label} threshold`, problems);
+    entry.hysteresis = intOr(raw.hysteresis, DEFAULTS.ultrasonicHysteresis, 0, 500, `${base.label} hysteresis`, problems);
+  }
+  return entry;
+}
+
+function normalizeSensor(raw, index, ctx) {
+  const base = checkEntry(raw, 'Sensor', index, SENSOR_TYPES, 'dht11', ctx);
+  if (!base) {
+    return null;
+  }
+  const { model, problems } = ctx;
+  if ((base.type === 'temperature' || base.type === 'light') && !model.analog.includes(base.port)) {
+    problems.push(`${base.label}: ignored, this sensor needs an analog port (${model.analog.join(', ')}).`);
+    return null;
+  }
+  const isDht = base.type in DHT_TYPES;
+  const entry = {
+    name: base.name,
+    port: base.port,
+    type: base.type,
+    // A DHT cannot be read more often than every 2 s; analog sensors are cheap.
+    interval: numberOr(raw.interval, isDht ? DEFAULTS.sensorInterval : 5, isDht ? 3 : 1, 3600, `${base.label} interval`, problems),
+  };
+  if (base.type === 'temperature') {
+    entry.bValue = intOr(raw.bValue, DEFAULTS.thermistorB, 1000, 10_000, `${base.label} bValue`, problems);
+  }
+  if (base.type === 'light') {
+    entry.maxLux = numberOr(raw.maxLux, DEFAULTS.maxLux, 1, 100_000, `${base.label} maxLux`, problems);
+  }
+  return entry;
+}
+
+function normalizeLcd(raw, problems) {
+  if (typeof raw !== 'object' || raw === null || raw.enabled !== true) {
+    return null;
+  }
+  const language = isEmpty(raw.language) ? 'fr' : String(raw.language).toLowerCase();
+  if (!LANGUAGES.includes(language)) {
+    problems.push(`LCD: "language" must be one of ${LANGUAGES.join(', ')}, using fr.`);
+  }
+  return {
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Écran',
+    rotate: intOr(raw.rotate, DEFAULTS.lcdRotate, 0, 3600, 'LCD rotate', problems),
+    language: LANGUAGES.includes(language) ? language : 'fr',
+    title: typeof raw.title === 'string' ? raw.title : 'GrovePi',
+  };
 }
 
 /**
@@ -59,66 +193,48 @@ function checkEntry(raw, kind, index, types, defaultType, problems) {
  * Never throws: invalid entries are dropped and described in `problems`.
  */
 export function normalizeConfig(raw = {}) {
+  raw ??= {};
   const problems = [];
-  const outputs = [];
-  const inputs = [];
-  const used = new Set();
 
-  const rawOutputs = Array.isArray(raw.outputs) ? raw.outputs : [];
-  const rawInputs = Array.isArray(raw.inputs) ? raw.inputs : [];
+  let modelKey = isEmpty(raw.model) ? DEFAULTS.model : String(raw.model).toLowerCase().replace(/\s+/g, '');
+  if (modelKey === 'grovepizero') {
+    modelKey = 'grovepi0';
+  }
+  if (!(modelKey in MODELS)) {
+    problems.push(`model: ${JSON.stringify(raw.model)} is not one of ${Object.keys(MODELS).join(', ')}, using ${DEFAULTS.model}.`);
+    modelKey = DEFAULTS.model;
+  }
+  const model = MODELS[modelKey];
 
-  rawOutputs.forEach((entry, index) => {
-    const base = checkEntry(entry, 'Output', index, OUTPUT_TYPES, 'switch', problems);
-    if (!base) {
-      return;
-    }
-    const key = `${base.board}:out:${base.pin}`;
-    if (used.has(key)) {
-      problems.push(`${base.label}: ignored, output ${base.pin} of board ${base.board} is already used.`);
-      return;
-    }
-    let autoOff = 0;
-    if (entry.autoOff !== undefined && entry.autoOff !== null && entry.autoOff !== '') {
-      autoOff = Number(entry.autoOff);
-      if (!Number.isFinite(autoOff) || autoOff < 0 || autoOff > 86_400) {
-        problems.push(`${base.label}: "autoOff" must be 0..86400 seconds, auto-off disabled.`);
-        autoOff = 0;
+  /** port -> name of the entry using it */
+  const used = new Map();
+  const ctx = { model, used, problems };
+
+  const collect = (list, normalize) => (Array.isArray(list) ? list : [])
+    .map((entry, index) => {
+      const result = normalize(entry, index, ctx);
+      if (result) {
+        used.set(result.port, result.name);
       }
-    }
-    used.add(key);
-    outputs.push({ name: base.name, board: base.board, pin: base.pin, type: base.type, autoOff });
-  });
+      return result;
+    })
+    .filter(Boolean);
 
-  rawInputs.forEach((entry, index) => {
-    const base = checkEntry(entry, 'Input', index, INPUT_TYPES, 'contact', problems);
-    if (!base) {
-      return;
-    }
-    const key = `${base.board}:in:${base.pin}`;
-    if (used.has(key)) {
-      problems.push(`${base.label}: ignored, input ${base.pin} of board ${base.board} is already used.`);
-      return;
-    }
-    used.add(key);
-    inputs.push({
-      name: base.name,
-      board: base.board,
-      pin: base.pin,
-      type: base.type,
-      invert: entry.invert === true,
-      debounce: intOr(entry.debounce, DEFAULTS.debounce, 0, 5000, `${base.label} debounce`, problems),
-    });
-  });
+  const outputs = collect(raw.outputs, normalizeOutput);
+  const inputs = collect(raw.inputs, normalizeInput);
+  const sensors = collect(raw.sensors, normalizeSensor);
 
   return {
     config: {
-      name: typeof raw.name === 'string' && raw.name ? raw.name : 'PiFace Digital',
-      spiBus: intOr(raw.spiBus, DEFAULTS.spiBus, 0, 6, 'spiBus', problems),
-      spiChipSelect: intOr(raw.spiChipSelect, DEFAULTS.spiChipSelect, 0, 1, 'spiChipSelect', problems),
-      spiSpeedHz: intOr(raw.spiSpeedHz, DEFAULTS.spiSpeedHz, 10_000, 10_000_000, 'spiSpeedHz', problems),
-      pollInterval: intOr(raw.pollInterval, DEFAULTS.pollInterval, 10, 1000, 'pollInterval', problems),
+      name: typeof raw.name === 'string' && raw.name ? raw.name : 'GrovePi',
+      model: modelKey,
+      i2cBus: intOr(raw.i2cBus, DEFAULTS.i2cBus, 0, 20, 'i2cBus', problems),
+      pollInterval: intOr(raw.pollInterval, DEFAULTS.pollInterval, 20, 1000, 'pollInterval', problems),
+      analogInterval: intOr(raw.analogInterval, DEFAULTS.analogInterval, 100, 60_000, 'analogInterval', problems),
       outputs,
       inputs,
+      sensors,
+      lcd: normalizeLcd(raw.lcd, problems),
     },
     problems,
   };
